@@ -4,7 +4,7 @@
 
 Filesystem Details is a read-only LinSpectacles applet for deep structural inspection of a selected mounted filesystem.
 
-Current release: **0.0.10**
+Current release: **0.1.4**
 
 Repository: <https://github.com/linspectacles/filesystem-details>
 
@@ -112,8 +112,8 @@ Exporting Physical Map data uses already-acquired map records and does not silen
 ### Target selection
 
 - `/proc/self/mountinfo`
-- current mount-namespace identity through `/proc/self/ns/mnt`
-- `statvfs()` where filesystem capacity/limit context is needed.
+- `/proc/self/ns/mnt` for mount namespace identity.
+- `/proc/self/fdinfo/<fd>` and optional `statx()` unique mount IDs to guard against inspecting replaced mounts.
 
 ### ext4
 
@@ -209,7 +209,7 @@ python -m pip install PyQt6
 python3 linspectacles_filesystem_details/standalone.py
 ```
 
-Filesystem-specific information comes from the Linux interfaces described under **Data sources and acquisition**; no separate userspace filesystem-analysis suite is required for the implemented 0.0.10 providers.
+Filesystem-specific information comes from the Linux interfaces described under **Data sources and acquisition**; no separate userspace filesystem-analysis suite is required for the implemented 0.1.4 providers.
 
 No RPM installation instructions are included in this README.
 
@@ -232,14 +232,20 @@ linspectacles_filesystem_details/
 ├── standalone.py
 ├── README.md
 ├── LICENSE
-└── filesystem_details/
-    ├── __init__.py
-    ├── _support.py
-    ├── applet.py
-    ├── filesystem_details.py
-    ├── filesystem_dialog.py
-    ├── mountinfo.py
-    └── icon.png
+├── filesystem_details/
+│   ├── __init__.py
+│   ├── _support.py
+│   ├── _acquisition_worker.py
+│   ├── applet.py
+│   ├── filesystem_details.py
+│   ├── filesystem_dialog.py
+│   ├── mountinfo.py
+│   └── icon.png
+├── tests/
+│   ├── test_physical_map_0_1_1.py
+│   ├── test_provider_completeness_0_1_2.py
+│   ├── test_export_columns_0_1_3.py
+│   └── test_mount_workers_0_1_4.py
 ```
 
 `applet.json` defines the applet's LinSpectacles identity and integration metadata. `standalone.py` provides direct standalone launching, while the applet entrypoint allows the same inspector to run inside LinSpectacles Hub.

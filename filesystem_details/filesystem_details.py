@@ -18,6 +18,30 @@ import struct
 import uuid
 from pathlib import Path
 
+try:
+    from .mountinfo import validate_mount_fd
+except ImportError:
+    try:
+        from mountinfo import validate_mount_fd
+    except ModuleNotFoundError:
+        # Direct-file import by the existing backend regression tests.
+        import importlib.util
+        _mount_spec = importlib.util.spec_from_file_location(
+            "filesystem_details_mountinfo_direct", Path(__file__).with_name("mountinfo.py")
+        )
+        _mount_mod = importlib.util.module_from_spec(_mount_spec)
+        _mount_spec.loader.exec_module(_mount_mod)
+        validate_mount_fd = _mount_mod.validate_mount_fd
+
+
+class InspectionCancelled(Exception):
+    """Cooperative cancellation of a superseded UI acquisition."""
+
+
+def _check_cancel(cancel_check):
+    if cancel_check is not None and cancel_check():
+        raise InspectionCancelled()
+
 
 # ---------------------------------------------------------------------------
 # Linux ioctl helpers
@@ -82,6 +106,34 @@ def _read_text(path, max_bytes=1024 * 1024):
         return "", f"read error: {exc}"
 
 
+def _read_text_with_limit(path, max_bytes):
+    """Read a bounded procfs text source and distinguish EOF from the cap.
+
+    The extra byte is only used to detect truncation; it is not parsed.
+    Existing small sysfs reads retain their original _read_text contract.
+    """
+    try:
+        with Path(path).open("rb") as handle:
+            raw = handle.read(max_bytes + 1)
+        truncated = len(raw) > max_bytes
+        text = raw[:max_bytes].decode("utf-8", errors="replace").strip()
+        return text, "ok", truncated
+    except FileNotFoundError:
+        return "", "unavailable", False
+    except PermissionError:
+        return "", "access denied", False
+    except OSError as exc:
+        return "", f"read error: {exc}", False
+
+
+def _acquisition(state, acquired=0, expected=None, failed=0, reason="", **extra):
+    """Additive evidence report: never infer completeness from a successful read."""
+    status = {"state": state, "acquired": int(acquired),
+              "expected": expected, "failed": int(failed), "reason": reason}
+    status.update(extra)
+    return status
+
+
 def _open_mountpoint(path):
     flags = os.O_RDONLY
     if hasattr(os, "O_CLOEXEC"):
@@ -130,7 +182,7 @@ _EXT4_SYSFS_READ_FIELDS = (
 )
 
 
-def _parse_ext4_mb_groups(text):
+def _parse_ext4_mb_groups(text, *, include_stats=False):
     """Parse /proc/fs/ext4/<dev>/mb_groups conservatively.
 
     Kernel versions have varied the header slightly.  Preserve raw values and
@@ -138,6 +190,8 @@ def _parse_ext4_mb_groups(text):
     """
     rows = []
     labels = []
+    candidate_lines = 0
+    rejected_lines = 0
     for raw_line in str(text).splitlines():
         line = raw_line.strip()
         if not line:
@@ -156,12 +210,17 @@ def _parse_ext4_mb_groups(text):
                 normalized.append(label if count == 0 else f"{label}_{count + 1}")
             labels = normalized
             continue
+        candidate_lines += 1
         match = re.match(r"^#?\s*(\d+)\s*:\s*(.*?)\s*\[\s*(.*?)\s*\]\s*$", line)
         if not match:
+            rejected_lines += 1
             continue
         group = int(match.group(1))
         leading = [int(value) for value in re.findall(r"-?\d+", match.group(2))]
         buddies = [int(value) for value in re.findall(r"-?\d+", match.group(3))]
+        if not leading or not buddies:
+            rejected_lines += 1
+            continue
         fields = {}
         for index, value in enumerate(leading):
             key = labels[index] if index < len(labels) else f"field_{index + 1}"
@@ -188,10 +247,13 @@ def _parse_ext4_mb_groups(text):
             "raw_fields": fields,
         }
         rows.append(row)
+    if include_stats:
+        return rows, {"candidate_lines": candidate_lines,
+                      "parsed_lines": len(rows), "rejected_lines": rejected_lines}
     return rows
 
 
-def inspect_ext4(record):
+def inspect_ext4(record, *, cancel_check=None):
     dev = _device_name(record)
     result = {
         "provider": "ext4",
@@ -208,9 +270,12 @@ def inspect_ext4(record):
         ],
         "allocation": [],
         "source_status": {},
+        "acquisition": {},
     }
     if not dev:
-        result["source_status"]["device"] = "kernel device name unavailable"
+        reason = "Kernel device name unavailable from the selected mount source"
+        result["source_status"]["device"] = reason
+        result["acquisition"]["allocation"] = _acquisition("unavailable", reason=reason)
         return result
 
     proc_dir = Path("/proc/fs/ext4") / dev
@@ -218,16 +283,50 @@ def inspect_ext4(record):
     result["summary"]["Kernel Device Name"] = dev
 
     for field in _EXT4_SYSFS_READ_FIELDS:
+        _check_cancel(cancel_check)
         text, state = _read_text(sys_dir / field, max_bytes=64 * 1024)
         if state == "ok":
             result["summary"][field] = text
     result["source_status"][str(sys_dir)] = "available" if sys_dir.is_dir() else "unavailable"
 
-    mb_text, state = _read_text(proc_dir / "mb_groups", max_bytes=32 * 1024 * 1024)
-    result["source_status"][str(proc_dir / "mb_groups")] = state
-    if state == "ok":
-        result["allocation"] = _parse_ext4_mb_groups(mb_text)
-        result["summary"]["Allocator Groups Reported"] = len(result["allocation"])
+    cap = 32 * 1024 * 1024
+    mb_text, read_state, truncated = _read_text_with_limit(proc_dir / "mb_groups", cap)
+    source = str(proc_dir / "mb_groups")
+    if read_state != "ok":
+        reason = f"mb_groups: {read_state}"
+        state = "unavailable" if read_state in {"unavailable", "access denied"} else "error"
+        result["source_status"][source] = reason
+        result["acquisition"]["allocation"] = _acquisition(state, reason=reason, limit_bytes=cap)
+        return result
+
+    _check_cancel(cancel_check)
+    rows, stats = _parse_ext4_mb_groups(mb_text, include_stats=True)
+    _check_cancel(cancel_check)
+    result["allocation"] = rows
+    rejected = stats["rejected_lines"]
+    if truncated:
+        state = "truncated"
+        reason = f"Input exceeded the {cap:,}-byte read limit"
+    elif rejected:
+        state = "partial" if rows else "error"
+        reason = f"{rejected:,} nonempty data line(s) could not be parsed"
+    elif not rows:
+        state = "error"
+        reason = "Readable mb_groups returned no recognised allocator groups"
+    else:
+        state = "complete"
+        reason = "All returned allocator data lines were parsed"
+    result["acquisition"]["allocation"] = _acquisition(
+        state, acquired=len(rows), expected=stats["candidate_lines"],
+        failed=rejected, reason=reason, limit_bytes=cap, input_truncated=truncated,
+        candidate_lines=stats["candidate_lines"],
+    )
+    result["source_status"][source] = f"{state}: {reason} ({len(rows):,} parsed)"
+    result["summary"]["Allocator Groups Reported"] = len(rows)
+    result["summary"]["Allocator Data Lines"] = stats["candidate_lines"]
+    result["summary"]["Allocator Lines Unparsed"] = rejected
+    result["summary"]["Allocator Input Truncated"] = "Yes" if truncated else "No"
+    result["summary"]["Allocation Acquisition"] = state.title()
     return result
 
 
@@ -341,7 +440,7 @@ def _health_state(checked, sick, mapping):
     return state, checked_names, sick_names
 
 
-def inspect_xfs(record):
+def inspect_xfs(record, *, cancel_check=None, verify_fd=False, expected_unique=None):
     result = {
         "provider": "XFS",
         "summary": {},
@@ -357,14 +456,24 @@ def inspect_xfs(record):
         ],
         "allocation": [],
         "source_status": {},
+        "acquisition": {},
     }
     mount_point = str(record.get("mount_point", ""))
     try:
         fd = _open_mountpoint(mount_point)
     except OSError as exc:
-        result["source_status"]["XFS filesystem fd"] = f"open error: {exc}"
+        reason = f"Mount open error: {exc}"
+        result["source_status"]["XFS filesystem fd"] = reason
+        result["acquisition"]["allocation"] = _acquisition("unavailable", reason=reason)
         return result
+    if verify_fd:
+        try:
+            validate_mount_fd(fd, record, expected_unique=expected_unique)
+        except Exception:
+            os.close(fd)
+            raise
     try:
+        _check_cancel(cancel_check)
         raw = bytearray(ctypes.sizeof(XfsFsopGeom))
         geom = XfsFsopGeom.from_buffer(raw)
         fcntl.ioctl(fd, XFS_IOC_FSGEOMETRY, raw, True)
@@ -391,13 +500,17 @@ def inspect_xfs(record):
             "Sick Metadata": ", ".join(sick_names) if sick_names else "None reported",
         })
 
+        acquired = 0
+        failed = 0
         for agno in range(int(geom.agcount)):
+            _check_cancel(cancel_check)
             raw_ag = bytearray(ctypes.sizeof(XfsAgGeometry))
             ag = XfsAgGeometry.from_buffer(raw_ag)
             ag.ag_number = agno
             try:
                 fcntl.ioctl(fd, XFS_IOC_AG_GEOMETRY, raw_ag, True)
             except OSError as exc:
+                failed += 1
                 result["allocation"].append({
                     "ag": agno,
                     "length": None,
@@ -409,6 +522,7 @@ def inspect_xfs(record):
                     "sick": "",
                 })
                 continue
+            acquired += 1
             state, checked, sick = _health_state(
                 ag.ag_checked, ag.ag_sick, _XFS_AG_HEALTH
             )
@@ -422,9 +536,25 @@ def inspect_xfs(record):
                 "checked": ", ".join(checked) if checked else "None reported",
                 "sick": ", ".join(sick) if sick else "None reported",
             })
-        result["source_status"]["XFS_IOC_AG_GEOMETRY"] = "ok"
+        expected = int(geom.agcount)
+        state = ("complete" if failed == 0 else
+                 "partial" if acquired else "error")
+        reason = (f"{acquired:,}/{expected:,} AG geometry queries succeeded; "
+                  f"{failed:,} unavailable")
+        result["acquisition"]["allocation"] = _acquisition(
+            state, acquired=acquired, expected=expected, failed=failed, reason=reason
+        )
+        result["source_status"]["XFS_IOC_AG_GEOMETRY"] = f"{state}: {reason}"
+        result["summary"].update({
+            "AG Geometry Expected": expected,
+            "AG Geometry Acquired": acquired,
+            "AG Geometry Unavailable": failed,
+            "Allocation Acquisition": state.title(),
+        })
     except OSError as exc:
-        result["source_status"]["XFS_IOC_FSGEOMETRY"] = f"unavailable: {exc}"
+        reason = f"Filesystem geometry unavailable: {exc}"
+        result["source_status"]["XFS_IOC_FSGEOMETRY"] = reason
+        result["acquisition"]["allocation"] = _acquisition("unavailable", reason=reason)
     finally:
         os.close(fd)
     return result
@@ -498,24 +628,36 @@ _BTRFS_PROFILE = (
 _BTRFS_CSUM = {0: "CRC32C", 1: "XXHASH", 2: "SHA256", 3: "BLAKE2"}
 
 
-def _btrfs_space_info(fd):
+def _btrfs_space_info(fd, *, include_status=False):
+    """Read Btrfs space classes with a bounded two-call ioctl protocol.
+
+    include_status is additive: callers using the old interface still receive
+    the list of rows.  The status records how many entries were reported by
+    both ioctl calls, including races and the defensive 4,096-slot cap.
+    """
     first = bytearray(ctypes.sizeof(BtrfsSpaceArgsBase))
     base = BtrfsSpaceArgsBase.from_buffer(first)
     base.space_slots = 0
     base.total_spaces = 0
     fcntl.ioctl(fd, BTRFS_IOC_SPACE_INFO, first, True)
-    total = int(base.total_spaces)
-    if total <= 0:
-        return []
-    total = min(total, 4096)  # defensive bound; normal systems are tiny.
+    initial = int(base.total_spaces)
+    limit = 4096
+    if initial <= 0:
+        status = _acquisition("complete", acquired=0, expected=0,
+                              reason="No space classes reported",
+                              reported_initial=0, reported_final=0, reported_recheck=None,
+                              limit_entries=limit)
+        return ([], status) if include_status else []
+    slots = min(initial, limit)
     base_size = ctypes.sizeof(BtrfsSpaceArgsBase)
     info_size = ctypes.sizeof(BtrfsSpaceInfo)
-    buf = bytearray(base_size + total * info_size)
+    buf = bytearray(base_size + slots * info_size)
     args = BtrfsSpaceArgsBase.from_buffer(buf)
-    args.space_slots = total
+    args.space_slots = slots
     args.total_spaces = 0
     fcntl.ioctl(fd, BTRFS_IOC_SPACE_INFO, buf, True)
-    count = min(int(args.total_spaces), total)
+    reported_final = int(args.total_spaces)
+    count = min(reported_final, slots)
     rows = []
     for index in range(count):
         info = BtrfsSpaceInfo.from_buffer(buf, base_size + index * info_size)
@@ -529,20 +671,58 @@ def _btrfs_space_info(fd):
             "free_bytes": max(0, int(info.total_bytes) - int(info.used_bytes)),
             "flags": f"0x{int(info.flags):016x}",
         })
-    return rows
+    # The second ioctl can return at most space_slots records, so a full
+    # buffer does not prove the number of classes stayed constant. Recheck the
+    # count only in that case; the returned rows remain the original snapshot.
+    rechecked = None
+    recheck_error = ""
+    if count == slots and initial <= limit:
+        probe = bytearray(base_size)
+        count_args = BtrfsSpaceArgsBase.from_buffer(probe)
+        count_args.space_slots = 0
+        count_args.total_spaces = 0
+        try:
+            fcntl.ioctl(fd, BTRFS_IOC_SPACE_INFO, probe, True)
+            rechecked = int(count_args.total_spaces)
+        except OSError as exc:
+            recheck_error = f"Space entry recount failed: {exc}"
+    if initial > limit or reported_final > limit or (rechecked is not None and rechecked > limit):
+        state = "truncated" if rows else "error"
+        reason = f"Reported space entries exceed the {limit:,}-entry safety limit"
+    elif recheck_error:
+        state = "partial" if rows else "error"
+        reason = recheck_error
+    elif (initial != reported_final or
+          (rechecked is not None and rechecked != initial)):
+        state = "partial" if rows else "error"
+        reason = (f"Space entry count changed during acquisition "
+                  f"({initial:,} initially; {reported_final:,} returned; "
+                  f"{rechecked if rechecked is not None else 'not rechecked'} on recount)")
+    else:
+        state = "complete"
+        reason = "All reported space entries acquired"
+    status = _acquisition(
+        state, acquired=len(rows),
+        expected=max(initial, reported_final, rechecked or 0),
+        failed=0, reason=reason, reported_initial=initial,
+        reported_final=reported_final, reported_recheck=rechecked,
+        limit_entries=limit,
+    )
+    return (rows, status) if include_status else rows
 
 
-def inspect_btrfs(record):
+def inspect_btrfs(record, *, cancel_check=None, verify_fd=False, expected_unique=None):
     result = {
         "provider": "Btrfs",
         "summary": {},
         "devices": [],
+        "acquisition": {},
         "allocation_columns": [
             ("class", "Class"),
             ("profile", "Profile"),
             ("total_bytes", "Total"),
             ("used_bytes", "Used"),
-            ("free_bytes", "Unallocated in Class"),
+            ("free_bytes", "Unused in Allocated Class Space"),
             ("flags", "Flags"),
         ],
         "allocation": [],
@@ -552,9 +732,19 @@ def inspect_btrfs(record):
     try:
         fd = _open_mountpoint(mount_point)
     except OSError as exc:
-        result["source_status"]["Btrfs filesystem fd"] = f"open error: {exc}"
+        reason = f"Mount open error: {exc}"
+        result["source_status"]["Btrfs filesystem fd"] = reason
+        for area in ("devices", "allocation"):
+            result["acquisition"][area] = _acquisition("unavailable", reason=reason)
         return result
+    if verify_fd:
+        try:
+            validate_mount_fd(fd, record, expected_unique=expected_unique)
+        except Exception:
+            os.close(fd)
+            raise
     try:
+        _check_cancel(cancel_check)
         raw = bytearray(ctypes.sizeof(BtrfsFsInfo))
         info = BtrfsFsInfo.from_buffer(raw)
         # Ask for checksum/generation/metadata UUID if the running kernel knows
@@ -570,6 +760,7 @@ def inspect_btrfs(record):
             "Sector Size": int(info.sectorsize),
             "Clone Alignment": int(info.clone_alignment),
             "Reported FS Info Flags": f"0x{int(info.flags):016x}",
+            "Space Class Unused Meaning": "Reported allocated class/profile bytes minus used bytes; not free device capacity",
         })
         returned_flags = int(info.flags)
         if returned_flags & (1 << 0):
@@ -585,8 +776,12 @@ def inspect_btrfs(record):
         # Filesystem-native member devices only.  Stop once all reported
         # devices have been found; device IDs may be sparse.
         found = 0
-        max_id = min(int(info.max_id), 65536)
+        unexpected_errors = 0
+        limit_devid = 65536
+        expected = int(info.num_devices)
+        max_id = min(int(info.max_id), limit_devid)
         for devid in range(1, max_id + 1):
+            _check_cancel(cancel_check)
             if found >= int(info.num_devices):
                 break
             raw_dev = bytearray(ctypes.sizeof(BtrfsDevInfo))
@@ -597,6 +792,7 @@ def inspect_btrfs(record):
             except OSError as exc:
                 if exc.errno in {errno.ENODEV, errno.ENOENT, errno.EINVAL}:
                     continue
+                unexpected_errors += 1
                 result["source_status"][f"BTRFS_IOC_DEV_INFO({devid})"] = f"error: {exc}"
                 continue
             found += 1
@@ -608,15 +804,52 @@ def inspect_btrfs(record):
                 "bytes_used": int(dev.bytes_used),
                 "path": path_bytes.decode("utf-8", errors="replace"),
             })
-        result["source_status"]["BTRFS_IOC_DEV_INFO"] = "ok" if found else "no device rows returned"
+        capped = int(info.max_id) > limit_devid and found < expected
+        if capped:
+            device_state = "truncated" if found else "error"
+            device_reason = (f"Stopped at device ID {limit_devid:,}, before the reported "
+                             f"maximum ID {int(info.max_id):,}")
+        elif found != expected or unexpected_errors:
+            device_state = "partial" if found else "error"
+            device_reason = f"{found:,}/{expected:,} devices found; {unexpected_errors:,} query error(s)"
+        else:
+            device_state = "complete"
+            device_reason = f"All {expected:,} reported member devices acquired"
+        result["acquisition"]["devices"] = _acquisition(
+            device_state, acquired=found, expected=expected,
+            failed=unexpected_errors, reason=device_reason,
+            max_device_id=int(info.max_id), scanned_through=max_id,
+            id_limit=limit_devid,
+        )
+        result["source_status"]["BTRFS_IOC_DEV_INFO"] = f"{device_state}: {device_reason}"
+        result["summary"]["Member Devices Expected"] = expected
+        result["summary"]["Member Devices Acquired"] = found
+        result["summary"]["Device Discovery"] = device_state.title()
 
         try:
-            result["allocation"] = _btrfs_space_info(fd)
-            result["source_status"]["BTRFS_IOC_SPACE_INFO"] = "ok"
+            _check_cancel(cancel_check)
+            space_rows, space_status = _btrfs_space_info(fd, include_status=True)
+            result["allocation"] = space_rows
+            result["acquisition"]["allocation"] = space_status
+            result["source_status"]["BTRFS_IOC_SPACE_INFO"] = (
+                f"{space_status['state']}: {space_status['reason']} "
+                f"({space_status['acquired']:,} entries)"
+            )
+            result["summary"]["Space Entries Initially Reported"] = space_status["reported_initial"]
+            result["summary"]["Space Entries Returned"] = space_status["reported_final"]
+            if space_status["reported_recheck"] is not None:
+                result["summary"]["Space Entries Rechecked"] = space_status["reported_recheck"]
+            result["summary"]["Space Entries Acquired"] = len(space_rows)
+            result["summary"]["Allocation Acquisition"] = space_status["state"].title()
         except OSError as exc:
-            result["source_status"]["BTRFS_IOC_SPACE_INFO"] = f"unavailable: {exc}"
+            reason = f"Space information unavailable: {exc}"
+            result["source_status"]["BTRFS_IOC_SPACE_INFO"] = reason
+            result["acquisition"]["allocation"] = _acquisition("unavailable", reason=reason)
     except OSError as exc:
-        result["source_status"]["BTRFS_IOC_FS_INFO"] = f"unavailable: {exc}"
+        reason = f"Filesystem information unavailable: {exc}"
+        result["source_status"]["BTRFS_IOC_FS_INFO"] = reason
+        for area in ("devices", "allocation"):
+            result["acquisition"][area] = _acquisition("unavailable", reason=reason)
     finally:
         os.close(fd)
     return result
@@ -719,15 +952,26 @@ def _fsmap_flags(flags):
     return ", ".join(names) if names else "None reported"
 
 
-def filesystem_map(record, max_records=100000, batch_size=256):
-    """Retrieve a read-only FS_IOC_GETFSMAP snapshot for the selected mount."""
+def filesystem_map(record, max_records=100000, batch_size=256, *, cancel_check=None, verify_fd=False, expected_unique=None):
+    """Retrieve a read-only FS_IOC_GETFSMAP snapshot for the selected mount.
+
+    The acquisition state is explicit: complete means the returned records
+    reached the end, partial means an error occurred after valid records,
+    truncated means the record limit was reached without an end marker, and
+    error means acquisition failed before usable records were returned.
+    """
     mount_point = str(record.get("mount_point", ""))
     fstype = str(record.get("fstype", "")).lower()
     rows = []
-    status = {"source": "FS_IOC_GETFSMAP", "truncated": False, "error": ""}
+    status = {
+        "source": "FS_IOC_GETFSMAP",
+        "state": "error",
+        "truncated": False,
+        "error": "",
+        "device_values_are_dev_t": False,
+    }
 
-    # The deep Btrfs allocation provider does not imply support for GETFSMAP.
-    # Check the filesystem type before opening the mount or issuing an ioctl.
+    # A Btrfs allocation provider does not imply GETFSMAP support.
     if fstype == "btrfs":
         status["error"] = (
             "Btrfs does not expose FS_IOC_GETFSMAP. "
@@ -749,12 +993,18 @@ def filesystem_map(record, max_records=100000, batch_size=256):
         else:
             status["error"] = f"Cannot open the selected mount: {exc}"
         return rows, status
+    if verify_fd:
+        try:
+            validate_mount_fd(fd, record, expected_unique=expected_unique)
+        except Exception:
+            os.close(fd)
+            raise
     try:
+        _check_cancel(cancel_check)
         head_size = ctypes.sizeof(FsMapHead)
         rec_size = ctypes.sizeof(FsMap)
         low_key_bytes = bytes(rec_size)
-        # The high key spans the full documented fsmap keyspace, but reserved
-        # fields must remain zero or the kernel may reject the request.
+        # Reserved fields stay zero, as required by the ioctl contract.
         high_key = FsMap()
         high_key.fmr_device = 0xFFFFFFFF
         high_key.fmr_flags = 0xFFFFFFFF
@@ -763,7 +1013,15 @@ def filesystem_map(record, max_records=100000, batch_size=256):
         high_key.fmr_offset = 0xFFFFFFFFFFFFFFFF
         high_key.fmr_length = 0
         high_key_bytes = ctypes.string_at(ctypes.addressof(high_key), rec_size)
+
+        # An empty requested limit is a bounded result, not a complete map.
+        if max_records <= 0 or batch_size <= 0:
+            status["state"] = "truncated"
+            status["truncated"] = True
+            return rows, status
+
         while len(rows) < max_records:
+            _check_cancel(cancel_check)
             count = min(batch_size, max_records - len(rows))
             buf = bytearray(head_size + count * rec_size)
             head = FsMapHead.from_buffer(buf)
@@ -771,35 +1029,64 @@ def filesystem_map(record, max_records=100000, batch_size=256):
             ctypes.memmove(ctypes.addressof(head.fmh_keys[0]), low_key_bytes, rec_size)
             ctypes.memmove(ctypes.addressof(head.fmh_keys[1]), high_key_bytes, rec_size)
             fcntl.ioctl(fd, FS_IOC_GETFSMAP, buf, True)
+            is_dev_t = bool(int(head.fmh_oflags) & FMH_OF_DEV_T)
+            status["device_values_are_dev_t"] |= is_dev_t
             entries = min(int(head.fmh_entries), count)
             if entries <= 0:
+                status["state"] = "complete"
                 break
+
             last_raw = None
             saw_last = False
             for index in range(entries):
                 rec = FsMap.from_buffer(buf, head_size + index * rec_size)
+                flags = int(rec.fmr_flags)
+                raw_device = int(rec.fmr_device)
+                raw_offset = int(rec.fmr_offset)
+                no_logical_offset = bool(flags & (FMR_OF_SPECIAL_OWNER | FMR_OF_EXTENT_MAP))
                 row = {
-                    "device": int(rec.fmr_device),
+                    "device": raw_device,
+                    "device_display": (
+                        f"{os.major(raw_device)}:{os.minor(raw_device)}"
+                        if is_dev_t else str(raw_device)
+                    ),
                     "physical_start": int(rec.fmr_physical),
-                    "physical_end": int(rec.fmr_physical + rec.fmr_length - 1) if rec.fmr_length else int(rec.fmr_physical),
+                    "physical_end": int(rec.fmr_physical + rec.fmr_length - 1)
+                    if rec.fmr_length else int(rec.fmr_physical),
                     "length": int(rec.fmr_length),
-                    "owner": _fsmap_owner(rec.fmr_owner, rec.fmr_flags, fstype),
+                    "owner": _fsmap_owner(rec.fmr_owner, flags, fstype),
                     "owner_raw": int(rec.fmr_owner),
-                    "logical_offset": int(rec.fmr_offset),
-                    "flags": _fsmap_flags(rec.fmr_flags),
-                    "flags_raw": int(rec.fmr_flags),
+                    "logical_offset": None if no_logical_offset else raw_offset,
+                    "flags": _fsmap_flags(flags),
+                    "flags_raw": flags,
                 }
+                if is_dev_t:
+                    row["device_major"] = os.major(raw_device)
+                    row["device_minor"] = os.minor(raw_device)
+                if no_logical_offset:
+                    row["logical_offset_reason"] = (
+                        "Not meaningful for special-owner or extent-map records"
+                    )
+                    row["logical_offset_raw"] = raw_offset
                 rows.append(row)
-                last_raw = bytes(memoryview(buf)[head_size + index * rec_size: head_size + (index + 1) * rec_size])
-                if int(rec.fmr_flags) & FMR_OF_LAST:
+                last_raw = bytes(memoryview(buf)[
+                    head_size + index * rec_size:head_size + (index + 1) * rec_size
+                ])
+                if flags & FMR_OF_LAST:
                     saw_last = True
                     break
+
             if saw_last or entries < count or last_raw is None:
+                status["state"] = "complete"
                 break
+            # The kernel interprets fmr_length in the low key as an advance
+            # past the previous record; preserve the complete record bytes.
             low_key_bytes = last_raw
-        if len(rows) >= max_records:
+        else:
+            # Limit exhausted without reaching the kernel-reported end.
+            status["state"] = "truncated"
             status["truncated"] = True
-        status["device_values_are_dev_t"] = bool(int(head.fmh_oflags) & FMH_OF_DEV_T) if 'head' in locals() else False
+
     except OSError as exc:
         if exc.errno in {errno.ENOTTY, errno.EOPNOTSUPP}:
             status["error"] = (
@@ -809,6 +1096,7 @@ def filesystem_map(record, max_records=100000, batch_size=256):
             status["error"] = "Permission denied by the kernel during physical-map acquisition."
         else:
             status["error"] = f"FS_IOC_GETFSMAP request failed: {exc}"
+        status["state"] = "partial" if rows else "error"
     finally:
         os.close(fd)
     return rows, status
@@ -832,14 +1120,14 @@ def deep_provider_name(record):
     return "Unavailable"
 
 
-def inspect_filesystem(record):
+def inspect_filesystem(record, *, cancel_check=None, verify_fd=False, expected_unique=None):
     fstype = str(record.get("fstype", "")).lower()
     if fstype == "ext4":
-        return inspect_ext4(record)
+        return inspect_ext4(record) if cancel_check is None else inspect_ext4(record, cancel_check=cancel_check)
     if fstype == "xfs":
-        return inspect_xfs(record)
+        return inspect_xfs(record) if cancel_check is None else inspect_xfs(record, cancel_check=cancel_check, verify_fd=verify_fd, expected_unique=expected_unique)
     if fstype == "btrfs":
-        return inspect_btrfs(record)
+        return inspect_btrfs(record) if cancel_check is None else inspect_btrfs(record, cancel_check=cancel_check, verify_fd=verify_fd, expected_unique=expected_unique)
     return {
         "provider": "Unavailable",
         "summary": {},

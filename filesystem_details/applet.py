@@ -6,7 +6,7 @@
 
 APPLET_ID = "linspectacles-filesystem-details"
 APPLET_NAME = "Filesystem Details"
-APPLET_VERSION = "0.0.10"
+APPLET_VERSION = "0.1.4"
 APPLET_AUTHOR = "brunonlinespace"
 APPLET_EDITOR = "brunonlinespace"
 APPLET_ORGANIZATION_ID = "linspectacles"
@@ -282,6 +282,11 @@ class FilesystemDetailsApplet(QWidget):
         self.visible_records = []
         self._metadata_font = None
         self.settings = QSettings("brunonlinespace", "linspectacles-filesystem-details")
+        saved_hidden = self.settings.value("columns/hidden", [])
+        if isinstance(saved_hidden, str):
+            saved_hidden = [saved_hidden] if saved_hidden else []
+        self._hidden_columns = {str(col) for col in (saved_hidden or [])}
+        self._host_column_callback = None
         self.details_orientation = str(self.settings.value("details_orientation", "horizontal")).lower()
         if self.details_orientation not in {"horizontal", "vertical"}:
             self.details_orientation = "horizontal"
@@ -419,9 +424,26 @@ class FilesystemDetailsApplet(QWidget):
     def show_options(self):
         FilesystemDetailsOptionsDialog(self).exec()
 
+    def _column_visibility_changed(self, column_id, hidden):
+        if hidden:
+            self._hidden_columns.add(column_id)
+        else:
+            self._hidden_columns.discard(column_id)
+        stored = sorted(self._hidden_columns)
+        self.settings.setValue("columns/hidden", stored)
+        if callable(self._host_column_callback):
+            self._host_column_callback(stored)
+
     def apply_host_settings(self, settings=None, column_visibility_callback=None):
         settings = settings or {}
         self.details_view.apply_host_font(settings.get("metadata_font", ""))
+        self._host_column_callback = (
+            column_visibility_callback if callable(column_visibility_callback) else None
+        )
+        if "hidden_columns" in settings:
+            self._hidden_columns = {str(item) for item in (settings.get("hidden_columns") or [])}
+            self.settings.setValue("columns/hidden", sorted(self._hidden_columns))
+        self.details_view.refresh_column_visibility()
 
     def set_theme_colors(self, text_bg, text_fg, key_fg, value_fg, status_bg, status_fg):
         self.details_view.set_theme_colors(

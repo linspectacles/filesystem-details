@@ -4,6 +4,8 @@
 
 import os
 import re
+import ctypes
+import struct
 from pathlib import Path
 
 _ESCAPE_RE = re.compile(r"\\([0-7]{3})")
@@ -193,3 +195,89 @@ def format_bytes(value):
                 return f"{int(value):,} {unit}"
             return f"{value:.2f} {unit}"
         value /= 1024.0
+
+
+# Selected-mount validation: source and path are never treated as interchangeable.
+_MOUNT_FIELDS = ("mount_id", "mount_point", "fstype", "major_minor", "root", "source")
+
+
+class MountChangedError(RuntimeError):
+    """The selected mount cannot be proven current; do not publish its data."""
+
+
+def mount_identity(record):
+    return tuple(str(record.get(field, "")) for field in _MOUNT_FIELDS)
+
+
+def unique_mount_id(path=None, fd=None):
+    """Optional Linux >=6.8 statx unique mount ID (not a reusable mountinfo ID).
+
+    No syscall support or unavailable permission -> None; snapshots and fdinfo
+    remain the compatibility fallback. The statx response is the 256-byte Linux
+    UAPI struct; stx_mask starts at 0x0, stx_mnt_id at 0x90.
+    """
+    if (path is None) == (fd is None):
+        raise ValueError("Provide exactly one of path and fd")
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.statx
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        result = ctypes.create_string_buffer(256)
+        mask = 0x4000  # STATX_MNT_ID_UNIQUE
+        flags = 0x1000 if fd is not None else 0x800  # AT_EMPTY_PATH / AT_NO_AUTOMOUNT
+        dirfd = int(fd) if fd is not None else -100  # AT_FDCWD
+        name = b"" if fd is not None else os.fsencode(path)
+        if fn(dirfd, name, flags, mask, ctypes.byref(result)) != 0:
+            return None
+        if not struct.unpack_from("=I", result, 0)[0] & mask:
+            return None
+        return struct.unpack_from("=Q", result, 0x90)[0]
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def validate_current_mount(record, *, expected_namespace=None, expected_unique=None,
+                           current_records=None, current_namespace=None, current_unique=None):
+    """Refuse stale/replaced/obscured mounts, including same-point stacked mounts.
+
+    Reusable mount IDs alone are insufficient. If statx unique IDs are available
+    they additionally detect replacement by an identical mountinfo tuple.
+    """
+    namespace = mount_namespace_identity() if current_namespace is None else current_namespace
+    if expected_namespace is not None and namespace != expected_namespace:
+        raise MountChangedError("Mount namespace changed; refresh the filesystem list.")
+    records = read_mountinfo() if current_records is None else current_records
+    chosen_id = str(record.get("mount_id", ""))
+    match = next((r for r in records if str(r.get("mount_id", "")) == chosen_id), None)
+    if match is None or mount_identity(match) != mount_identity(record):
+        raise MountChangedError("Selected mount was removed or replaced; refresh the filesystem list.")
+    # Later mountinfo entries for an overmount at this same point obscure older
+    # entries. A selected hidden mount must not be read through its old path.
+    for candidate in records:
+        if (candidate is not match and candidate.get("mount_point") == match.get("mount_point")
+                and str(candidate.get("parent_id", "")) == chosen_id):
+            raise MountChangedError("Selected mount is obscured by another mount; refresh the list.")
+    if expected_unique is not None:
+        current = unique_mount_id(record.get("mount_point")) if current_unique is None else current_unique
+        if current is None or current != expected_unique:
+            raise MountChangedError("Selected mount identity changed; refresh the filesystem list.")
+    return True
+
+
+def validate_mount_fd(fd, record, *, expected_unique=None, fdinfo_text=None, fd_unique=None):
+    """Validate the actual descriptor used by native filesystem ioctls."""
+    if fdinfo_text is None:
+        try:
+            with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as handle:
+                fdinfo_text = handle.read()
+        except OSError as exc:
+            raise MountChangedError(f"Cannot verify opened filesystem descriptor: {exc}") from exc
+    found = re.search(r"(?m)^mnt_id:\s*(\d+)\s*$", fdinfo_text)
+    if found is None or found.group(1) != str(record.get("mount_id", "")):
+        raise MountChangedError("Opened mount does not match selected mount; refresh the list.")
+    if expected_unique is not None:
+        current = unique_mount_id(fd=fd) if fd_unique is None else fd_unique
+        if current is None or current != expected_unique:
+            raise MountChangedError("Opened mount has changed; refresh the list.")
+    return True

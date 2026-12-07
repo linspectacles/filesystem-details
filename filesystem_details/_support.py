@@ -220,7 +220,7 @@ def _markdown_export(title, order, labels, records, sections):
     return "\n".join(lines).rstrip() + "\n"
 
 
-def export_records_dialog(parent, title, records, columns=None, sections=None):
+def export_records_dialog(parent, title, records, columns=None, sections=None, json_source_data=None):
     """Export already-collected applet data. Plain text is the default format."""
     order, labels, clean_records = _export_schema(records, columns)
     filters = (
@@ -249,6 +249,10 @@ def export_records_dialog(parent, title, records, columns=None, sections=None):
         payload = {"applet": title, "items": clean_records}
         if sections:
             payload["sections"] = {str(k): str(v) for k, v in sections.items()}
+        # Preserve typed/nested kernel/provider records for machine consumers,
+        # while retaining the existing four-column "items" compatibility list.
+        if json_source_data is not None:
+            payload["raw_views"] = json_source_data
         text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     elif selected_filter.startswith("Markdown"):
         extension = ".md"

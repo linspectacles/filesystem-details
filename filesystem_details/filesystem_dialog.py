@@ -4,27 +4,55 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QThread, QTimer, QCoreApplication, pyqtSlot
+from threading import Event
 from PyQt6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
 from PyQt6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QLineEdit,
-    QFrame, QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+    QFrame, QHeaderView, QMenu, QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
     QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 try:
     from ._support import MetadataHighlighter, NumericTableWidgetItem, export_records_dialog, metadata_font_qss, apply_metadata_font, default_metadata_font
     from .filesystem_details import filesystem_map, inspect_filesystem
-    from .mountinfo import format_bytes
+    from .mountinfo import format_bytes, mount_namespace_identity, unique_mount_id, mount_identity, validate_current_mount, MountChangedError
+    from ._acquisition_worker import FilesystemAcquisitionWorker
 except ImportError:
     from _support import MetadataHighlighter, NumericTableWidgetItem, export_records_dialog, metadata_font_qss, apply_metadata_font, default_metadata_font
     from filesystem_details import filesystem_map, inspect_filesystem
-    from mountinfo import format_bytes
+    from mountinfo import format_bytes, mount_namespace_identity, unique_mount_id, mount_identity, validate_current_mount, MountChangedError
+    from _acquisition_worker import FilesystemAcquisitionWorker
+
+
+_RUNNING_THREADS = {}  # id(thread): (thread, worker, cancel_event)
+_QUIT_CONNECTED = False
+
+
+def _shutdown_acquisitions():
+    # Blocking ioctl calls may need to return before Qt can release its threads.
+    for thread, worker, cancel in list(_RUNNING_THREADS.values()):
+        cancel.set()
+    for thread, worker, cancel in list(_RUNNING_THREADS.values()):
+        if thread.isRunning():
+            thread.wait()
+
+
+def _track_thread(thread, worker, cancel):
+    global _QUIT_CONNECTED
+    _RUNNING_THREADS[id(thread)] = (thread, worker, cancel)
+    app = QCoreApplication.instance()
+    if app is not None and not _QUIT_CONNECTED:
+        app.aboutToQuit.connect(_shutdown_acquisitions)
+        _QUIT_CONNECTED = True
+    # No reference to the QWidget is retained by this lifecycle hook.
+    thread.finished.connect(lambda key=id(thread): _RUNNING_THREADS.pop(key, None))
+    thread.finished.connect(thread.deleteLater)
 
 
 def _display_value(key, value):
     if value is None:
-        return "Unavailable"
+        return "Not applicable" if key == "logical_offset" else "Unavailable"
     if key in {"total_bytes", "used_bytes", "free_bytes"} and isinstance(value, int):
         return format_bytes(value)
     if key in {"length", "physical_start", "physical_end", "logical_offset"} and isinstance(value, int):
@@ -48,6 +76,11 @@ class FilesystemDetailsView(QWidget):
         self.map_status = None
         self._summary_text = ""
         self._allocation_columns = []
+        self._column_specs = {"allocation": [], "map": [
+            ("device_display", "Device"), ("physical_start", "Physical Start"),
+            ("length", "Length"), ("owner", "Owner"),
+            ("logical_offset", "Logical Offset"), ("flags", "Flags"),
+        ]}
         self._text_bg = "#1e1e1e"
         self._text_fg = "#dcdcdc"
         self._key_color = "#4ec9b0"
@@ -57,6 +90,17 @@ class FilesystemDetailsView(QWidget):
         self.owner._metadata_font = self._metadata_font
         self._allocation_status_base = "Ready - Select an allocation unit to inspect properties."
         self._map_status_base = "Physical filesystem map has not been collected."
+        self._generation = 0
+        self._active = {}   # request_id: (kind, record_identity, event)
+        self._namespace = None
+        self._unique_mount = None
+        self._closed = False
+        self._render_tasks = {}
+        self._filter_tasks = {}
+        self._filter_timer = QTimer(self)
+        self._filter_timer.timeout.connect(self._filter_batch)
+        self._render_timer = QTimer(self)
+        self._render_timer.timeout.connect(self._render_batch)
         self._build_ui()
         self.set_details_orientation(self.owner.details_orientation, initial=True)
         self.set_details_visible(self.owner.details_visible)
@@ -99,6 +143,7 @@ class FilesystemDetailsView(QWidget):
         self.allocation_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.allocation_table = QTableWidget(0, 0)
         self._configure_table(self.allocation_table)
+        self._install_column_menu(self.allocation_table, "allocation")
         self.allocation_table.itemSelectionChanged.connect(self._allocation_selected)
         self.allocation_splitter.addWidget(self.allocation_table)
         self.allocation_panel, self.allocation_details = self._make_details_panel()
@@ -138,6 +183,8 @@ class FilesystemDetailsView(QWidget):
             "Device", "Physical Start", "Length", "Owner", "Logical Offset", "Flags"
         ])
         self._configure_table(self.map_table)
+        self._install_column_menu(self.map_table, "map")
+        self._apply_column_visibility("map")
         self.map_table.itemSelectionChanged.connect(self._map_selected)
         self.map_splitter.addWidget(self.map_table)
         self.map_panel, self.map_details = self._make_details_panel()
@@ -289,6 +336,80 @@ class FilesystemDetailsView(QWidget):
         table.setSortingEnabled(True)
         table.horizontalHeader().setStretchLastSection(True)
 
+    def _column_identity(self, which, column_id):
+        """Stable host/standalone ID, independent of displayed column index."""
+        if which == "allocation":
+            provider = (self.deep or {}).get("provider", "Unavailable")
+            return f"allocation.{provider.casefold()}.{column_id}"
+        return f"map.{column_id}"
+
+    def _install_column_menu(self, table, which):
+        header = table.horizontalHeader()
+        header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header.customContextMenuRequested.connect(
+            lambda pos, section=which: self._show_column_menu(section, pos)
+        )
+
+    def _apply_column_visibility(self, which):
+        table = self.allocation_table if which == "allocation" else self.map_table
+        specs = self._column_specs[which]
+        hidden = self.owner._hidden_columns
+        if not specs:
+            return
+        desired = [self._column_identity(which, key) in hidden for key, _ in specs]
+        if all(desired):
+            # The final visible column must never be hidden, including when the
+            # host supplied stale or invalid preferences.
+            desired[0] = False
+        for index, should_hide in enumerate(desired):
+            table.setColumnHidden(index, should_hide)
+        self._resize_visible_columns(which)
+
+    def _resize_visible_columns(self, which):
+        table = self.allocation_table if which == "allocation" else self.map_table
+        header = table.horizontalHeader()
+        visible = [i for i in range(table.columnCount()) if not table.isColumnHidden(i)]
+        if not visible:
+            return
+        # Qt's stretchLastSection uses the physical final column, even if hidden.
+        header.setStretchLastSection(False)
+        for i in visible:
+            header.setSectionResizeMode(
+                i, QHeaderView.ResizeMode.Stretch if i == visible[-1]
+                else QHeaderView.ResizeMode.Interactive
+            )
+
+    def _set_column_visible(self, which, index, visible):
+        table = self.allocation_table if which == "allocation" else self.map_table
+        specs = self._column_specs[which]
+        if index < 0 or index >= len(specs):
+            return False
+        if not visible and sum(not table.isColumnHidden(i) for i in range(len(specs))) <= 1:
+            # No new widget or status strip is introduced.
+            return False
+        table.setColumnHidden(index, not visible)
+        key = self._column_identity(which, specs[index][0])
+        self.owner._column_visibility_changed(key, not visible)
+        self._resize_visible_columns(which)
+        return True
+
+    def _show_column_menu(self, which, pos):
+        table = self.allocation_table if which == "allocation" else self.map_table
+        menu = QMenu(table)
+        for index, (_key, label) in enumerate(self._column_specs[which]):
+            action = menu.addAction(str(label))
+            action.setCheckable(True)
+            action.setChecked(not table.isColumnHidden(index))
+            action.triggered.connect(
+                lambda checked, i=index, section=which:
+                self._set_column_visible(section, i, checked)
+            )
+        menu.exec(table.horizontalHeader().mapToGlobal(pos))
+
+    def refresh_column_visibility(self):
+        for which in ("allocation", "map"):
+            self._apply_column_visibility(which)
+
     def _filter_table(self, which):
         if which == "allocation":
             table, search, count, details = (
@@ -301,6 +422,17 @@ class FilesystemDetailsView(QWidget):
                 self.map_count, self.map_details,
             )
         needle = search.text().strip().casefold()
+        if which in self._render_tasks:
+            return  # new rows will be filtered after the final render batch
+        if table.rowCount() > 512:
+            self._filter_tasks[which] = [0, needle, 0, None, self._generation]
+            table.clearSelection()
+            details.clear()
+            count.setText("Filtering…")
+            if not self._filter_timer.isActive():
+                self._filter_timer.start(0)
+            return
+        self._filter_tasks.pop(which, None)
         visible = []
         for row in range(table.rowCount()):
             haystack = " ".join(
@@ -319,8 +451,145 @@ class FilesystemDetailsView(QWidget):
             table.selectRow(visible[0])
         self._update_tab_status(which)
 
+    def _filter_batch(self):
+        for which, task in list(self._filter_tasks.items()):
+            if task[4] != self._generation or self._closed:
+                self._filter_tasks.pop(which, None)
+                continue
+            table = self.allocation_table if which == "allocation" else self.map_table
+            count = self.allocation_count if which == "allocation" else self.map_count
+            details = self.allocation_details if which == "allocation" else self.map_details
+            start, needle, matched, first, generation = task
+            end = min(start + 128, table.rowCount())
+            for row in range(start, end):
+                haystack = " ".join(
+                    table.item(row, col).text() if table.item(row, col) is not None else ""
+                    for col in range(table.columnCount())
+                ).casefold()
+                hit = not needle or needle in haystack
+                table.setRowHidden(row, not hit)
+                if hit:
+                    matched += 1
+                    if first is None:
+                        first = row
+            task[:4] = [end, needle, matched, first]
+            if end >= table.rowCount():
+                self._filter_tasks.pop(which, None)
+                count.setText(f"{matched:,} / {table.rowCount():,} shown")
+                if first is None:
+                    table.clearSelection()
+                    details.clear()
+                else:
+                    table.selectRow(first)
+                self._update_tab_status(which)
+        if not self._filter_tasks:
+            self._filter_timer.stop()
+        self._update_map_eligibility()
+
+    @staticmethod
+    def _can_map(record):
+        return str((record or {}).get("fstype", "")).lower() in {"ext4", "xfs"}
+
+    def _cancel_requests(self):
+        self._generation += 1
+        for _kind, _identity, event in self._active.values():
+            event.set()
+        self._active.clear()
+        self._render_tasks.clear()
+        self._render_timer.stop()
+        self._filter_tasks.clear()
+        self._filter_timer.stop()
+
+    def _update_map_eligibility(self):
+        eligible = self._can_map(self.record)
+        busy = (any(not event.is_set() for _kind, _identity, event in self._active.values())
+                or bool(self._render_tasks) or bool(self._filter_tasks))
+        self.map_btn.setEnabled(bool(eligible and not busy and not self._closed))
+        if not eligible and self.record:
+            self.map_btn.setToolTip("FS_IOC_GETFSMAP is only available for ext4 and XFS here.")
+        else:
+            self.map_btn.setToolTip("")
+
+    def _start_acquisition(self, kind):
+        if self._closed or not self.record:
+            return False
+        identity = mount_identity(self.record)
+        if any(current_kind == kind and selected == identity
+               for current_kind, selected, event in self._active.values()
+               if not event.is_set()):
+            return False  # an identical active request is already running
+        if kind == "map" and (not self._can_map(self.record)
+                              or self._active or self._render_tasks or self._filter_tasks):
+            self._update_map_eligibility()
+            return False
+        self._generation += 1
+        request_id = self._generation
+        cancel = Event()
+        worker = FilesystemAcquisitionWorker(kind, request_id, self.record,
+                                             self._namespace, self._unique_mount, cancel)
+        thread = QThread()
+        worker.moveToThread(thread)
+        self._active[request_id] = (kind, identity, cancel)
+        _track_thread(thread, worker, cancel)
+        thread.started.connect(worker.run)
+        worker.result.connect(self._handle_acquisition_result)
+        # Direct quit is safe from the worker thread and does not depend on the
+        # GUI event loop still running when its owner window is closed.
+        worker.result.connect(thread.quit, Qt.ConnectionType.DirectConnection)
+        worker.result.connect(worker.deleteLater)
+        thread.start()
+        self._update_map_eligibility()
+        return True
+
+    @pyqtSlot(object)
+    def _handle_acquisition_result(self, response):
+        request_id = response["request_id"]
+        request = self._active.pop(request_id, None)
+        self._update_map_eligibility()
+        if (request is None or self._closed or request_id != self._generation
+                or mount_identity(self.record) != request[1]):
+            return  # obsolete worker must never publish its records
+        kind = response["kind"]
+        state = response["state"]
+        if state == "cancelled":
+            return
+        if state == "ok":
+            # A mount might change between the worker's post-check and Qt's
+            # delivery of the result. Recheck once before publishing any data.
+            try:
+                validate_current_mount(self.record, expected_namespace=self._namespace,
+                                       expected_unique=self._unique_mount)
+            except (MountChangedError, OSError) as exc:
+                state = "stale"
+                response["reason"] = str(exc)
+        if state != "ok":
+            reason = response.get("reason", "Acquisition unavailable")
+            if state == "stale":
+                reason = "Selected mount changed: " + reason
+            if kind == "inspection":
+                self.deep = None
+                self._summary_text = ""
+                self._set_tab_status("allocation", reason)
+            else:
+                self.map_rows = []
+                self.map_status = {"state": "error", "error": reason,
+                                   "source": "FS_IOC_GETFSMAP", "truncated": False}
+                self._set_tab_status("map", reason)
+                self._filter_table("map")
+            return
+        if kind == "inspection":
+            self.deep = response["data"]
+            self._populate_summary()
+            self._populate_allocation()
+        else:
+            self.map_rows, self.map_status = response["data"]
+            self._populate_map()
+
     def set_record(self, record):
+        self._cancel_requests()
         self.record = dict(record or {})
+        self._namespace = mount_namespace_identity() if self.record else None
+        self._unique_mount = unique_mount_id(self.record.get("mount_point")) if self.record else None
         if self.record:
             self.refresh_details()
         else:
@@ -341,7 +610,7 @@ class FilesystemDetailsView(QWidget):
         self.map_table.setRowCount(0)
         self.map_details.clear()
         self._set_tab_status("map", "Physical filesystem map has not been collected.")
-        self.map_btn.setEnabled(False)
+        self._update_map_eligibility()
         self._filter_table("allocation")
         self._filter_table("map")
 
@@ -349,16 +618,19 @@ class FilesystemDetailsView(QWidget):
         if not self.record:
             self.clear_details()
             return
-        self.map_btn.setEnabled(True)
-        self.deep = inspect_filesystem(self.record)
-        self.map_rows = []
-        self.map_status = None
-        self.map_table.setRowCount(0)
-        self.map_details.clear()
-        self._set_tab_status("map", "Physical filesystem map has not been collected for this acquisition.")
-        self._populate_summary()
-        self._populate_allocation()
-        self._filter_table("map")
+        self._cancel_requests()
+        self.clear_details()  # prevent stale previous selection reaching Summary/Export
+        self._set_tab_status("allocation", "Inspecting selected mounted filesystem…")
+        if self._can_map(self.record):
+            self._set_tab_status("map", "Physical filesystem map has not been collected for this acquisition.")
+        else:
+            self._set_tab_status("map", "Physical Map is unsupported for this filesystem type.")
+        self._start_acquisition("inspection")
+
+    def closeEvent(self, event):
+        self._closed = True
+        self._cancel_requests()
+        super().closeEvent(event)
 
     def show_summary(self):
         if not self.record or not self.deep:
@@ -452,55 +724,76 @@ class FilesystemDetailsView(QWidget):
         ])
         self._summary_text = "\n".join(lines) + "\n"
 
+    def _start_incremental_render(self, which, rows, keys, finalize):
+        table = self.allocation_table if which == "allocation" else self.map_table
+        table.setSortingEnabled(False)
+        table.setRowCount(0)
+        self._render_tasks[which] = [list(rows), list(keys), 0, finalize, self._generation]
+        if not self._render_timer.isActive():
+            self._render_timer.start(0)
+        self._update_map_eligibility()
+
+    def _render_batch(self):
+        for which, task in list(self._render_tasks.items()):
+            if task[4] != self._generation or self._closed:
+                self._render_tasks.pop(which, None)
+                continue
+            rows, keys, offset, finalize, generation = task
+            table = self.allocation_table if which == "allocation" else self.map_table
+            end = min(offset + 128, len(rows))
+            table.setRowCount(end)
+            for row_index in range(offset, end):
+                record = rows[row_index]
+                for col_index, key in enumerate(keys):
+                    value = record.get(key, record.get("device") if key == "device_display" else None)
+                    display = _display_value(key, value)
+                    item = (NumericTableWidgetItem(display, value)
+                            if isinstance(value, (int, float)) else QTableWidgetItem(display))
+                    if col_index == 0:
+                        item.setData(Qt.ItemDataRole.UserRole, record)
+                    table.setItem(row_index, col_index, item)
+            task[2] = end
+            if end >= len(rows):
+                self._render_tasks.pop(which, None)
+                table.setSortingEnabled(True)
+                finalize()
+        if not self._render_tasks:
+            self._render_timer.stop()
+        self._update_map_eligibility()
+
     def _populate_allocation(self):
         rows = list(self.deep.get("allocation", []))
         columns = list(self.deep.get("allocation_columns", []))
         self._allocation_columns = columns
+        self._column_specs["allocation"] = columns
         self.allocation_table.setSortingEnabled(False)
         self.allocation_table.clear()
-        self.allocation_table.setRowCount(len(rows))
+        self.allocation_table.setRowCount(0)
         self.allocation_table.setColumnCount(len(columns))
         self.allocation_table.setHorizontalHeaderLabels([label for _key, label in columns])
-        for row_index, record in enumerate(rows):
-            for col_index, (key, _label) in enumerate(columns):
-                value = record.get(key)
-                display = _display_value(key, value)
-                if isinstance(value, (int, float)):
-                    item = NumericTableWidgetItem(display, value)
-                else:
-                    item = QTableWidgetItem(display)
-                if col_index == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, record)
-                self.allocation_table.setItem(row_index, col_index, item)
-        self.allocation_table.setSortingEnabled(True)
+        self._apply_column_visibility("allocation")
         provider = self.deep.get("provider", "Unavailable")
-        if rows:
-            if provider == "ext4":
-                self._set_tab_status("allocation", 
-                    "ext4 multiblock allocator buddy-cache groups reported by the mounted filesystem."
-                )
-            elif provider == "XFS":
-                self._set_tab_status("allocation", 
-                    "XFS allocation groups. 'Unchecked / no conclusion' is not treated as healthy."
-                )
-            elif provider == "Btrfs":
-                self._set_tab_status("allocation", 
-                    "Btrfs filesystem-native space classes/profiles; these are not presented as XFS/ext4 groups."
-                )
-            else:
-                self._set_tab_status("allocation", "")
-            self._set_tab_status(
-                "allocation",
-                f"Refreshed {provider} allocation inventory: {len(rows):,} unit(s). "
-                + self._allocation_status_base,
-            )
-            self.allocation_table.selectRow(0)
+        acquisition = (self.deep.get("acquisition") or {}).get("allocation")
+        if acquisition:
+            state = str(acquisition.get("state", "unavailable")).title()
+            acquired = int(acquisition.get("acquired", 0))
+            expected = acquisition.get("expected")
+            reason = str(acquisition.get("reason", ""))
+            counts = f"{acquired:,} acquired"
+            if expected is not None:
+                counts += f" of {int(expected):,} reported"
+            self._set_tab_status("allocation", f"{provider} allocation — {state}: {counts}. {reason}".strip())
+        elif rows:
+            self._set_tab_status("allocation", f"Refreshed {provider} allocation inventory: {len(rows):,} unit(s).")
         else:
-            self._set_tab_status("allocation",
-                "No filesystem-native allocation-unit rows are available for this selected mount/provider."
-            )
-            self.allocation_details.clear()
-        self._filter_table("allocation")
+            self._set_tab_status("allocation", "No filesystem-native allocation-unit rows are available for this selected mount/provider.")
+        def finish():
+            if rows:
+                self.allocation_table.selectRow(0)
+            else:
+                self.allocation_details.clear()
+            self._filter_table("allocation")
+        self._start_incremental_render("allocation", rows, [key for key, _ in columns], finish)
 
     def _allocation_selected(self):
         row = self.allocation_table.currentRow()
@@ -522,7 +815,10 @@ class FilesystemDetailsView(QWidget):
                 rendered = ", ".join(f"2^{i}={count}" for i, count in enumerate(value))
             else:
                 rendered = _display_value(key, value)
-            lines.append(f"{str(key).replace('_', ' ').title()}: {rendered}")
+            label = ("Unused in Allocated Class Space"
+                     if key == "free_bytes" and self.deep.get("provider") == "Btrfs"
+                     else str(key).replace("_", " ").title())
+            lines.append(f"{label}: {rendered}")
         if isinstance(record.get("raw_fields"), dict) and record["raw_fields"]:
             lines.extend(["", "--- RAW REPORTED FIELDS ---"])
             for key, value in record["raw_fields"].items():
@@ -531,48 +827,40 @@ class FilesystemDetailsView(QWidget):
         self._update_tab_status("allocation")
 
     def acquire_map(self):
-        if not self.record:
+        if not self.record or not self._can_map(self.record):
+            self._update_map_eligibility()
             return
-        self.map_btn.setEnabled(False)
-        self._set_tab_status("map", "Collecting read-only physical filesystem map…")
-        try:
-            rows, status = filesystem_map(self.record, max_records=20000, batch_size=256)
-            self.map_rows = rows
-            self.map_status = status
-            self._populate_map()
-        finally:
-            self.map_btn.setEnabled(True)
+        if self._start_acquisition("map"):
+            self.map_rows = []
+            self.map_status = None
+            self.map_table.setRowCount(0)
+            self.map_details.clear()
+            self._set_tab_status("map", "Collecting read-only physical filesystem map…")
 
     def _populate_map(self):
-        self.map_table.setSortingEnabled(False)
-        self.map_table.setRowCount(len(self.map_rows))
-        keys = ["device", "physical_start", "length", "owner", "logical_offset", "flags"]
-        for row_index, record in enumerate(self.map_rows):
-            for col_index, key in enumerate(keys):
-                value = record.get(key)
-                display = _display_value(key, value)
-                if isinstance(value, (int, float)):
-                    item = NumericTableWidgetItem(display, value)
-                else:
-                    item = QTableWidgetItem(display)
-                if col_index == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, record)
-                self.map_table.setItem(row_index, col_index, item)
-        self.map_table.setSortingEnabled(True)
-        error = (self.map_status or {}).get("error", "")
-        if error:
+        keys = ["device_display", "physical_start", "length", "owner", "logical_offset", "flags"]
+        status = self.map_status or {}
+        state = status.get("state", "error" if status.get("error") else "complete")
+        error = status.get("error", "")
+        if state == "partial":
+            self._set_tab_status(
+                "map", f"Partial physical map: {len(self.map_rows):,} mapping(s) retained; {error}"
+            )
+        elif state == "error":
             self._set_tab_status("map", f"Physical map unavailable: {error}")
-        elif (self.map_status or {}).get("truncated"):
-            self._set_tab_status("map", 
-                f"Showing first {len(self.map_rows):,} reported mappings; safety limit reached."
+        elif state == "truncated":
+            self._set_tab_status(
+                "map", f"Showing first {len(self.map_rows):,} reported mappings; safety limit reached."
             )
         else:
-            self._set_tab_status("map", f"{len(self.map_rows):,} physical filesystem mappings reported.")
-        if self.map_rows:
-            self.map_table.selectRow(0)
-        else:
-            self.map_details.clear()
-        self._filter_table("map")
+            self._set_tab_status("map", f"{len(self.map_rows):,} physical filesystem mappings reported (complete).")
+        def finish():
+            if self.map_rows:
+                self.map_table.selectRow(0)
+            else:
+                self.map_details.clear()
+            self._filter_table("map")
+        self._start_incremental_render("map", self.map_rows, keys, finish)
 
     def _map_selected(self):
         row = self.map_table.currentRow()
@@ -588,7 +876,17 @@ class FilesystemDetailsView(QWidget):
             return
         lines = ["--- MAPPING ---"]
         for key, value in record.items():
-            lines.append(f"{str(key).replace('_', ' ').title()}: {_display_value(key, value)}")
+            if key == "device":
+                label = "Device Raw Identifier"
+            elif key == "device_display":
+                label = "Device" if "device_major" in record else "Device Identifier"
+            elif key == "logical_offset_raw":
+                label = "Raw Offset (not meaningful for this record)"
+            elif key == "logical_offset_reason":
+                label = "Logical Offset Explanation"
+            else:
+                label = str(key).replace("_", " ").title()
+            lines.append(f"{label}: {_display_value(key, value)}")
         lines.extend(["", "Owner values are kernel/API-reported identities; no pathname is inferred."])
         self._replace_info(self.map_details, "\n".join(lines) + "\n")
         self._update_tab_status("map")
@@ -602,6 +900,12 @@ class FilesystemDetailsView(QWidget):
 
     @staticmethod
     def _append_fields(flat_records, view, records, columns):
+        """Flatten every acquired record property with stable readable paths.
+
+        Declared inventory fields keep their existing labels/order. All other
+        provider fields, including nested values, follow in insertion order.
+        No filesystem acquisition or mutation is performed by the exporter.
+        """
         records = list(records or [])
         if not records:
             flat_records.append({
@@ -609,23 +913,70 @@ class FilesystemDetailsView(QWidget):
                 "value": "No collected records.",
             })
             return
+
+        def emit(record_id, field, key, value):
+            if isinstance(value, dict):
+                if not value:
+                    flat_records.append({"view": view, "record": record_id,
+                                         "field": field, "value": "{}"})
+                for child_key, child_value in value.items():
+                    emit(record_id, f"{field} / {child_key}", str(child_key), child_value)
+            elif isinstance(value, (list, tuple)):
+                if not value:
+                    flat_records.append({"view": view, "record": record_id,
+                                         "field": field, "value": "[]"})
+                for offset, child_value in enumerate(value):
+                    index_label = f"2^{offset}" if key == "buddy_counts" else str(offset)
+                    emit(record_id, f"{field} / {index_label}", key, child_value)
+            else:
+                flat_records.append({
+                    "view": view, "record": record_id,
+                    "field": field, "value": _display_value(key, value),
+                })
+
         for index, record in enumerate(records, 1):
+            record_id = str(index)
+            exported = set()
             for key, label in columns:
-                if key in record:
-                    flat_records.append({
-                        "view": view,
-                        "record": str(index),
-                        "field": label,
-                        "value": _display_value(key, record[key]),
-                    })
-            # Provider-specific raw fields are retained in the export.
-            raw = record.get("raw_fields")
-            if isinstance(raw, dict):
-                for key, value in raw.items():
-                    flat_records.append({
-                        "view": view, "record": str(index),
-                        "field": f"Raw: {key}", "value": _display_value(key, value),
-                    })
+                if key in record and key not in exported:
+                    emit(record_id, label, key, record[key])
+                    exported.add(key)
+            for key, value in record.items():
+                if key in exported:
+                    continue
+                if key == "raw_fields" and isinstance(value, dict):
+                    for child_key, child_value in value.items():
+                        emit(record_id, f"Raw: {child_key}", str(child_key), child_value)
+                else:
+                    label = ("Buddy Counts" if key == "buddy_counts" else
+                             str(key).replace("_", " ").title())
+                    emit(record_id, label, key, value)
+                exported.add(key)
+
+    @staticmethod
+    def _append_acquisition(flat_records, view, report):
+        """Carry provider completeness into Allocation-only exports as well."""
+        if not isinstance(report, dict) or not report:
+            return
+        for key, title in (
+            ("state", "Acquisition State"),
+            ("acquired", "Acquired Records"),
+            ("expected", "Expected / Reported Records"),
+            ("failed", "Failed Queries / Lines"),
+            ("reason", "Acquisition Explanation"),
+            ("limit_bytes", "Read Limit (Bytes)"),
+            ("limit_entries", "Entry Limit"),
+            ("input_truncated", "Input Truncated"),
+            ("reported_initial", "Initially Reported Entries"),
+            ("reported_final", "Entries Returned by Second Query"),
+            ("reported_recheck", "Rechecked Reported Entries"),
+        ):
+            value = report.get(key)
+            if value is not None:
+                flat_records.append({
+                    "view": view, "record": "", "field": title,
+                    "value": _display_value(key, value),
+                })
 
     def export_selected_views(self, selected, parent=None):
         target = parent or self
@@ -656,6 +1007,10 @@ class FilesystemDetailsView(QWidget):
                     })
 
         if "allocation" in selected:
+            self._append_acquisition(
+                flat_records, "Allocation",
+                (self.deep or {}).get("acquisition", {}).get("allocation"),
+            )
             self._append_fields(
                 flat_records, "Allocation",
                 (self.deep or {}).get("allocation", []),
@@ -677,13 +1032,34 @@ class FilesystemDetailsView(QWidget):
                 self._append_fields(
                     flat_records, "Physical Map", self.map_rows,
                     [
-                        ("device", "Device"), ("physical_start", "Physical Start"),
+                        ("device_display", "Device"), ("device", "Device Raw Identifier"),
+                        ("device_major", "Device Major"), ("device_minor", "Device Minor"),
+                        ("physical_start", "Physical Start"),
                         ("physical_end", "Physical End"), ("length", "Length"),
                         ("owner", "Owner"), ("owner_raw", "Owner Raw"),
-                        ("logical_offset", "Logical Offset"), ("flags", "Flags"),
-                        ("flags_raw", "Flags Raw"),
+                        ("logical_offset", "Logical Offset"),
+                        ("logical_offset_reason", "Logical Offset Explanation"),
+                        ("logical_offset_raw", "Raw Offset (not meaningful for this record)"),
+                        ("flags", "Flags"), ("flags_raw", "Flags Raw"),
                     ],
                 )
+        json_source_data = {}
+        if "summary" in selected:
+            json_source_data["summary"] = {
+                "mount": dict(self.record),
+                "provider": self.deep.get("provider"),
+                "summary": self.deep.get("summary", {}),
+                "devices": self.deep.get("devices", []),
+                "source_status": self.deep.get("source_status", {}),
+                "acquisition": self.deep.get("acquisition", {}),
+            }
+        if "allocation" in selected:
+            json_source_data["allocation"] = list(self.deep.get("allocation", []))
+        if "map" in selected:
+            json_source_data["physical_map"] = {
+                "status": self.map_status,
+                "records": list(self.map_rows),
+            }
         export_records_dialog(
             target,
             "Filesystem Details",
@@ -695,6 +1071,7 @@ class FilesystemDetailsView(QWidget):
                 ("value", "Value"),
             ],
             sections=self._export_context(),
+            json_source_data=json_source_data,
         )
 
     def export_active(self):
