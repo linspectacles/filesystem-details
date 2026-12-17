@@ -4,21 +4,21 @@
 
 Filesystem Details is a read-only LinSpectacles applet for deep structural inspection of a selected mounted filesystem.
 
-Current release: **0.1.4**
+Current release: **0.1.5**
 
 Repository: <https://github.com/linspectacles/filesystem-details>
 
 <p align="center">
-  <a href="https://github.com/brunonlinespace/brunonlinespace/blob/main/linspectacles/filesystem-details.png">
+  <a href="https://github.com/linspectacles/linspectacles/blob/main/screenshots/applets/filesystem-details.png">
     <img
-      src="https://raw.githubusercontent.com/brunonlinespace/brunonlinespace/main/linspectacles/filesystem-details.png"
+      src="https://raw.githubusercontent.com/linspectacles/linspectacles/main/screenshots/applets/filesystem-details.png"
       alt="Filesystem Details screenshot"
       width="900"
     >
   </a>
 </p>
 
-## What Filesystem Details is
+## Overview
 
 Filesystem Details is a specialist structural filesystem inspector.
 
@@ -38,7 +38,7 @@ The applet is read-only. It does not mount, unmount, remount, repair, scrub, bal
 - **Allocation** inventory with matching Metadata Details.
 - Explicit **Physical Map** acquisition through `FS_IOC_GETFSMAP`.
 - Physical mapping is never acquired automatically by Refresh or Export.
-- Search and selection remain synchronized with Metadata Details.
+- Search and selection remain synchronised with Metadata Details.
 - Horizontal / Vertical Metadata Details layout.
 - Consolidated export for selected, already-acquired **Summary**, **Allocation**, and **Physical Map** data.
 - Unsupported filesystem types remain selectable but report that no deep structural provider is available rather than falling back to generic invented data.
@@ -171,7 +171,7 @@ Export allows the user to choose from already-acquired:
 
 No hidden Physical Map scan is triggered merely because Physical Map is selected for export.
 
-## Read-only boundary
+## Read-only and scope boundaries
 
 Filesystem Details does not:
 
@@ -202,6 +202,8 @@ Filesystem Details does not:
 
 The supplied source is directly runnable on Linux. The Python-side requirements are Python 3 and PyQt6.
 
+The standalone launcher imports the `linspectacles_filesystem_details` package. If your extracted source folder has a different name (for example, `filesystem-details-main` after downloading from GitHub), rename it to `linspectacles_filesystem_details` first. Run the following commands from its parent directory:
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
@@ -209,9 +211,7 @@ python -m pip install PyQt6
 python3 linspectacles_filesystem_details/standalone.py
 ```
 
-Filesystem-specific information comes from the Linux interfaces described under **Data sources and acquisition**; no separate userspace filesystem-analysis suite is required for the implemented 0.1.4 providers.
-
-No RPM installation instructions are included in this README.
+Filesystem-specific information comes from the Linux interfaces described under **Data sources and acquisition**; no separate userspace filesystem-analysis suite is required for the implemented 0.1.5 providers.
 
 ## LinSpectacles Hub
 
@@ -229,30 +229,25 @@ System-installed applets are discovered by the Hub from its system applet store 
 linspectacles_filesystem_details/
 ├── __init__.py
 ├── applet.json
-├── standalone.py
-├── README.md
 ├── LICENSE
-├── filesystem_details/
-│   ├── __init__.py
-│   ├── _support.py
-│   ├── _acquisition_worker.py
-│   ├── applet.py
-│   ├── filesystem_details.py
-│   ├── filesystem_dialog.py
-│   ├── mountinfo.py
-│   └── icon.png
-├── tests/
-│   ├── test_physical_map_0_1_1.py
-│   ├── test_provider_completeness_0_1_2.py
-│   ├── test_export_columns_0_1_3.py
-│   └── test_mount_workers_0_1_4.py
+├── README.md
+├── standalone.py
+└── filesystem_details/
+    ├── __init__.py
+    ├── _acquisition_worker.py
+    ├── _support.py
+    ├── applet.py
+    ├── filesystem_details.py
+    ├── filesystem_dialog.py
+    ├── icon.png
+    └── mountinfo.py
 ```
 
 `applet.json` defines the applet's LinSpectacles identity and integration metadata. `standalone.py` provides direct standalone launching, while the applet entrypoint allows the same inspector to run inside LinSpectacles Hub.
 
 ## Configuration
 
-Filesystem Details persists implemented presentation state using its existing settings model.
+Filesystem Details saves the supported/all mounts filter, hidden-column preferences, Metadata Details visibility and layout, and separate splitter sizes for the Allocation and Physical Map views in each orientation.
 
 Persisted UI state does not alter the selected filesystem or grant additional filesystem access.
 
@@ -278,6 +273,7 @@ GNU General Public License v3.0 or later. See [`LICENSE`](LICENSE).
 
 - LinSpectacles organisation: <https://github.com/linspectacles/>
 - LinSpectacles Hub: <https://github.com/linspectacles/linspectacles-hub>
+- LinSpectacles Fedora COPR: <https://copr.fedorainfracloud.org/coprs/brunonlinespace/linspectacles/>
 - Repository: <https://github.com/linspectacles/filesystem-details>
 - Issues: <https://github.com/linspectacles/filesystem-details/issues>
 
